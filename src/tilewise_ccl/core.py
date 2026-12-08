@@ -560,6 +560,103 @@ def reconcile(
 
 
 
+def _tables_python(tile_results_by_idx, grid_shape, connectivity, n_tiles, big_offset,
+                   spans=True):
+    """The reconciliation on tilewise-ccl's own Python path: the boundary graph
+    (`build_edges`), its union-find (`reconcile`) and every tile's dense table. Returns
+    `(full_luts, info)` as dyna-zarr's `operations.tile_tables` does; `spans=False`
+    skips the tile-span counts (zero then). Releases the tiles' boundary slabs."""
+    tile_results = list(tile_results_by_idx.values())
+    edges = build_edges(tile_results_by_idx, grid_shape, connectivity)
+    lut, n_groups = reconcile(tile_results, edges, n_tiles, big_offset)
+
+    # --- Assign DENSE final ids (1..N) and build a FULL per-tile LUT.
+    # `reconcile` returns SPARSE boundary-group ids (a disjoint high range that
+    # cannot collide with any tile's interior ids); we remap them here
+    # to a dense 1..n_groups range and give interior pieces the ids
+    # n_groups+1..N. This is a metadata-only loop over PIECES (not voxels), so
+    # producing dense ids costs nothing extra - no compaction pass over the
+    # array - and lets the output fit int32 whenever N < 2**31, halving the
+    # write volume vs sparse int64 ids. ---
+    # Every local id 1..n lives in the core (no halo), and touching_ids is a subset of it,
+    # so the interior count is just the size difference.
+    n_interior_total = sum(len(r["all_ids"]) - len(r["touching_ids"]) for r in tile_results)
+    n_final = n_interior_total + n_groups
+    out_dtype = np.int32 if n_final <= np.iinfo(np.int32).max else np.int64
+
+    # VECTORIZED per tile: the old form was a Python loop over EVERY local id in every
+    # tile (serial, between the two phases) - measured 2s / 16s / 160s for 10k / 100k / 1M
+    # ids per tile over a 729-tile grid. Both branches are pure array work:
+    #   * interior ids (touch no inter-tile face) take consecutive fresh dense ids, i.e. a
+    #     contiguous arange from the running counter;
+    #   * boundary ids map through their union-find group, deduplicated in first-appearance
+    #     order so the dense numbering is byte-identical to the loop's.
+    # Tiles are still visited in the same order, and within a tile ids ascend, so the ids
+    # produced are exactly the ones the scalar version produced.
+    group_dense: Dict[int, int] = {}  # sparse reconcile id -> dense id (1..n_groups)
+    next_interior = n_groups + 1
+    full_luts: Dict[Tile, np.ndarray] = {}
+    for tile_idx, result in tile_results_by_idx.items():
+        n = result["n_local"]
+        full_lut = np.zeros(n + 1, dtype=out_dtype)
+        if n == 0:
+            full_luts[tile_idx] = full_lut
+            continue
+
+        touching = result["touching_ids"]
+        if touching.size:
+            # Boundary ids, ascending (touching_ids is already sorted). Resolve each to its
+            # union-find group, then assign dense ids in FIRST-APPEARANCE order across the
+            # whole tile sweep - `group_dense` carries over between tiles exactly as before.
+            sparse_ids = np.fromiter((lut[(tile_idx, int(l))] for l in touching),
+                                     dtype=np.int64, count=touching.size)
+            for sp in sparse_ids:
+                if sp not in group_dense:
+                    group_dense[sp] = len(group_dense) + 1
+            full_lut[touching] = np.fromiter(
+                (group_dense[sp] for sp in sparse_ids),
+                dtype=out_dtype, count=sparse_ids.size)
+
+        # Interior ids = 1..n minus the touching ones -> one contiguous block of fresh ids.
+        interior_mask = np.ones(n + 1, dtype=bool)
+        interior_mask[0] = False
+        interior_mask[touching] = False
+        n_interior = int(np.count_nonzero(interior_mask))
+        if n_interior:
+            full_lut[interior_mask] = np.arange(
+                next_interior, next_interior + n_interior, dtype=out_dtype)
+            next_interior += n_interior
+
+        full_luts[tile_idx] = full_lut
+
+    tile_spans = []
+    if spans:
+        # --- Tile-span distribution of objects (metadata-only, no data pass).
+        # Interior objects live in exactly 1 tile. Each boundary GROUP (union-find
+        # over boundary pieces) is one object; the number of DISTINCT tiles its
+        # pieces occupy is how many tiles that object spans. A group spanning 1
+        # tile touches a border but does not cross it (its neighbor was
+        # background); spanning >=2 tiles means it crosses tile border(s);
+        # spanning >3 tiles is a "large" object straddling many tiles. Edges only
+        # ever link pieces in DIFFERENT tiles, so a 1-tile group has one piece. ---
+        group_tiles: Dict[int, set] = defaultdict(set)
+        for (piece_tile, _lid), sparse_id in lut.items():
+            group_tiles[sparse_id].add(piece_tile)
+        tile_spans = [len(ts) for ts in group_tiles.values()]
+        n_groups_single = sum(1 for c in tile_spans if c == 1)
+        n_crossing = sum(1 for c in tile_spans if c >= 2)
+        n_crossing_gt3 = sum(1 for c in tile_spans if c > 3)
+    else:
+        n_groups_single = n_crossing = n_crossing_gt3 = 0
+    info = {"dtype": np.dtype(out_dtype).name, "n_groups": n_groups, "n_edges": len(edges),
+            "n_interior": n_interior_total,
+            "n_pieces": sum(len(r["touching_ids"]) for r in tile_results),
+            "n_final": n_final, "groups_single": n_groups_single,
+            "groups_crossing": n_crossing, "groups_crossing_gt3": n_crossing_gt3,
+            "max_span": max(tile_spans) if tile_spans else 0}
+    return full_luts, info
+
+
 # --- Phase A worker plumbing -------------------------------------------------------------
 # Module level (not a closure) so a ProcessPoolExecutor can pickle it. The heavy, invariant
 # context (mask, struct, ...) is shipped ONCE per worker via the pool initializer rather than
@@ -990,98 +1087,44 @@ def label_array(
     t1 = time.perf_counter()
 
     tile_results_by_idx = {r["tile_idx"]: r for r in tile_results}
-    edges = build_edges(tile_results_by_idx, grid_shape, connectivity)
-    lut, n_groups = reconcile(tile_results, edges, n_tiles, big_offset)
+    dyna_tables = None
+    if backend == "dyna":
+        from dyna_zarr import operations as _dops
+        dyna_tables = getattr(_dops, "tile_tables", None)
+    if dyna_tables is not None:
+        # dyna-zarr's own reconciliation (Workplan WP17, task CC4): the boundary graph,
+        # union-find and dense tables in dyna's native engine without the GIL, with the
+        # same tables as the Python path below.
+        full_luts, info = dyna_tables(tile_results, grid_shape, connectivity,
+                                      max_threads=n_pool)
+        for r in tile_results:
+            r["boundaries"] = {}   # as build_edges' release: the slabs are done with
+    else:
+        full_luts, info = _tables_python(tile_results_by_idx, grid_shape, connectivity,
+                                         n_tiles, big_offset, diagnostics or properties)
     t2 = time.perf_counter()
+    n_groups = info["n_groups"]
+    n_interior_total = info["n_interior"]
+    n_final = info["n_final"]
+    out_dtype = np.int32 if info["dtype"] == "int32" else np.int64
     if verbose:
-        print(f"Reconciliation: {len(edges)} edges -> {n_groups} boundary groups")
-
-    # --- Assign DENSE final ids (1..N) and build a FULL per-tile LUT.
-    # `reconcile` returns SPARSE boundary-group ids (a disjoint high range that
-    # cannot collide with any tile's interior ids); we remap them here
-    # to a dense 1..n_groups range and give interior pieces the ids
-    # n_groups+1..N. This is a metadata-only loop over PIECES (not voxels), so
-    # producing dense ids costs nothing extra - no compaction pass over the
-    # array - and lets the output fit int32 whenever N < 2**31, halving the
-    # write volume vs sparse int64 ids. ---
-    # Every local id 1..n lives in the core (no halo), and touching_ids is a subset of it,
-    # so the interior count is just the size difference.
-    n_interior_total = sum(len(r["all_ids"]) - len(r["touching_ids"]) for r in tile_results)
-    n_final = n_interior_total + n_groups
-    out_dtype = np.int32 if n_final <= np.iinfo(np.int32).max else np.int64
-
-    # VECTORIZED per tile: the old form was a Python loop over EVERY local id in every
-    # tile (serial, between the two phases) - measured 2s / 16s / 160s for 10k / 100k / 1M
-    # ids per tile over a 729-tile grid. Both branches are pure array work:
-    #   * interior ids (touch no inter-tile face) take consecutive fresh dense ids, i.e. a
-    #     contiguous arange from the running counter;
-    #   * boundary ids map through their union-find group, deduplicated in first-appearance
-    #     order so the dense numbering is byte-identical to the loop's.
-    # Tiles are still visited in the same order, and within a tile ids ascend, so the ids
-    # produced are exactly the ones the scalar version produced.
-    group_dense: Dict[int, int] = {}  # sparse reconcile id -> dense id (1..n_groups)
-    next_interior = n_groups + 1
-    full_luts: Dict[Tile, np.ndarray] = {}
-    for tile_idx, result in tile_results_by_idx.items():
-        n = result["n_local"]
-        full_lut = np.zeros(n + 1, dtype=out_dtype)
-        if n == 0:
-            full_luts[tile_idx] = full_lut
-            continue
-
-        touching = result["touching_ids"]
-        if touching.size:
-            # Boundary ids, ascending (touching_ids is already sorted). Resolve each to its
-            # union-find group, then assign dense ids in FIRST-APPEARANCE order across the
-            # whole tile sweep - `group_dense` carries over between tiles exactly as before.
-            sparse_ids = np.fromiter((lut[(tile_idx, int(l))] for l in touching),
-                                     dtype=np.int64, count=touching.size)
-            for sp in sparse_ids:
-                if sp not in group_dense:
-                    group_dense[sp] = len(group_dense) + 1
-            full_lut[touching] = np.fromiter(
-                (group_dense[sp] for sp in sparse_ids),
-                dtype=out_dtype, count=sparse_ids.size)
-
-        # Interior ids = 1..n minus the touching ones -> one contiguous block of fresh ids.
-        interior_mask = np.ones(n + 1, dtype=bool)
-        interior_mask[0] = False
-        interior_mask[touching] = False
-        n_interior = int(np.count_nonzero(interior_mask))
-        if n_interior:
-            full_lut[interior_mask] = np.arange(
-                next_interior, next_interior + n_interior, dtype=out_dtype)
-            next_interior += n_interior
-
-        full_luts[tile_idx] = full_lut
+        print(f"Reconciliation: {info['n_edges']} edges -> {n_groups} boundary groups")
 
     n_pass2_tiles = sum(1 for r in tile_results if r["touching_ids"].size)
 
     diag = None
     if diagnostics or properties:
-        # --- Tile-span distribution of objects (metadata-only, no data pass).
-        # Interior objects live in exactly 1 tile. Each boundary GROUP (union-find
-        # over boundary pieces) is one object; the number of DISTINCT tiles its
-        # pieces occupy is how many tiles that object spans. A group spanning 1
-        # tile touches a border but does not cross it (its neighbor was
-        # background); spanning >=2 tiles means it crosses tile border(s);
-        # spanning >3 tiles is a "large" object straddling many tiles. Edges only
-        # ever link pieces in DIFFERENT tiles, so a 1-tile group has one piece. ---
-        group_tiles: Dict[int, set] = defaultdict(set)
-        for (piece_tile, _lid), sparse_id in lut.items():
-            group_tiles[sparse_id].add(piece_tile)
-        tile_spans = [len(ts) for ts in group_tiles.values()]
-        n_groups_single = sum(1 for c in tile_spans if c == 1)
-        n_crossing = sum(1 for c in tile_spans if c >= 2)
-        n_crossing_gt3 = sum(1 for c in tile_spans if c > 3)
-        max_tiles_spanned = max(tile_spans) if tile_spans else (1 if n_interior_total else 0)
+        n_groups_single = info["groups_single"]
+        n_crossing = info["groups_crossing"]
+        n_crossing_gt3 = info["groups_crossing_gt3"]
+        max_tiles_spanned = info["max_span"] or (1 if n_interior_total else 0)
 
         diag = {
             "n_tiles": n_tiles,
             "grid_shape": grid_shape,
             "n_interior_objects": n_interior_total,
             "n_boundary_pieces": sum(len(r["touching_ids"]) for r in tile_results),
-            "n_edges": len(edges),
+            "n_edges": info["n_edges"],
             "n_boundary_groups": n_groups,
             "n_final_objects": n_final,
             "output_dtype": np.dtype(out_dtype).name,

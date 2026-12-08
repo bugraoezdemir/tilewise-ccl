@@ -294,3 +294,37 @@ def test_phase_a_with_and_without_dyna_tile_metadata(tmp_path, blobs, monkeypatc
             np.testing.assert_array_equal(d_new[k], v, err_msg=k)
         else:
             assert d_new[k] == v, k
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+@pytest.mark.parametrize("connectivity", [1, 2, 3])
+def test_reconciliation_with_and_without_dyna_tile_tables(tmp_path, blobs, monkeypatch,
+                                                          connectivity, threads):
+    """dyna-zarr with ``operations.tile_tables`` reconciles the tiles there (its native
+    engine); an older dyna-zarr keeps our own build_edges / reconcile / tables. The same
+    tables, labels, diagnostics and properties."""
+    from dyna_zarr import operations as dops
+    if not hasattr(dops, "tile_tables"):
+        pytest.skip("this dyna-zarr has no tile_tables")
+    path = _write(tmp_path, blobs, (16, 16, 16))
+    calls = []
+    real = dops.tile_tables
+    monkeypatch.setattr(dops, "tile_tables",
+                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    new, d_new = label_array(io.read(path) > 128, tile_shape=(24, 32, 20),
+                             connectivity=connectivity, backend="dyna", properties=True,
+                             max_threads=threads)
+    assert calls == [1]
+    monkeypatch.delattr(dops, "tile_tables")
+    old, d_old = label_array(io.read(path) > 128, tile_shape=(24, 32, 20),
+                             connectivity=connectivity, backend="dyna", properties=True,
+                             max_threads=threads)
+    np.testing.assert_array_equal(_materialize(new), _materialize(old))
+    assert set(d_new) == set(d_old)
+    for k, v in d_old.items():
+        if k.startswith("time_"):
+            continue
+        if isinstance(v, np.ndarray):
+            np.testing.assert_array_equal(d_new[k], v, err_msg=k)
+        else:
+            assert d_new[k] == v, k
