@@ -399,6 +399,18 @@ class EdgeList:
             yield (self._unpack(pa), self._unpack(pb))
 
 
+def _edge_pairs_rows(slab_a, slab_b, n_transverse, budget):  # pragma: no cover
+    """The (a_lid, b_lid) pairs of two facing slabs as unique rows: for local ids too
+    large to pack into one int64 key (more than ~3e9 labels in one tile)."""
+    rows = []
+    for offset in _transverse_offsets(n_transverse, budget):
+        fa, fb = _aligned_faces(np.atleast_1d(slab_a), np.atleast_1d(slab_b), offset)
+        both = (fa != 0) & (fb != 0)
+        rows.append(np.stack([fa[both], fb[both]], axis=-1).astype(np.int64))
+    pairs = np.unique(np.concatenate(rows), axis=0) if rows else np.empty((0, 2), np.int64)
+    return pairs[:, 0], pairs[:, 1]
+
+
 def build_edges(
     tile_results_by_idx: Dict[Tile, dict], grid_shape: Tile, connectivity: int,
     release: bool = True,
@@ -444,40 +456,50 @@ def build_edges(
                 continue
             n_delta = sum(1 for o in off if o != 0)
             n_transverse = ndim - n_delta
-            # transverse budget: count_nonzero(t) <= connectivity - n_delta
-            for offset in _transverse_offsets(n_transverse, connectivity - n_delta + 1):
-                fa, fb = _aligned_faces(slab_a, slab_b, offset)
-                fa = np.atleast_1d(fa)
-                fb = np.atleast_1d(fb)
-                if fa.size == 0:
+            # Each (a_lid, b_lid) pair is packed into one int64 key, a_lid * key_stride +
+            # b_lid (`np.unique(stack, axis=0)` sorts structured rows: 3.1x slower, same
+            # pairs). key_stride exceeds every b id, so the packing is injective; the row
+            # form stays for the (unreachable in practice) case of an int64 overflow.
+            key_stride = int(tile_results_by_idx[neighbor]["n_local"]) + 1
+            n_a = int(result["n_local"])
+            if n_a > (np.iinfo(np.int64).max - key_stride) // key_stride:  # pragma: no cover
+                uniq_a, uniq_b = _edge_pairs_rows(slab_a, slab_b, n_transverse,
+                                                  connectivity - n_delta + 1)
+            else:
+                # Both slabs widened ONCE per tile pair (a pre-multiplied by key_stride),
+                # their nonzero masks taken once: the key of an aligned pair is then a
+                # plain sum. At connectivity 3 a face is compared at 9 transverse shifts,
+                # and redoing the casts and masks per shift dominated build_edges.
+                a64 = np.atleast_1d(slab_a).astype(np.int64) * np.int64(key_stride)
+                b64 = np.atleast_1d(slab_b).astype(np.int64)
+                nz_a, nz_b = a64 != 0, b64 != 0
+                parts = []
+                # transverse budget: count_nonzero(t) <= connectivity - n_delta
+                for offset in _transverse_offsets(n_transverse, connectivity - n_delta + 1):
+                    fa, fb = _aligned_faces(a64, b64, offset)
+                    ma, mb = _aligned_faces(nz_a, nz_b, offset)
+                    keys = (fa + fb)[ma & mb]
+                    if keys.size:
+                        # Neighbouring elements mostly repeat a pair (a component is a run
+                        # of one id along the face): drop repeats in O(n) before the sort.
+                        keep = np.empty(keys.size, dtype=bool)
+                        keep[0] = True
+                        np.not_equal(keys[1:], keys[:-1], out=keep[1:])
+                        parts.append(keys[keep])
+                if not parts:
                     continue
-                both = (fa != 0) & (fb != 0)
-                if not np.any(both):
-                    continue
-                a_ids = fa[both]
-                b_ids = fb[both]
-                # Deduplicate the (a_lid, b_lid) pairs. `np.unique(stack, axis=0)` does this
-                # by SORTING STRUCTURED ROWS, which profiled as 58% of build_edges (the
-                # single hottest line: ndarray.sort). Packing each pair into one int64 key
-                # and calling the plain 1-D np.unique is ~3.1x faster and yields exactly the
-                # same pair set (verified against the 2-D form). `stride` must exceed every
-                # b id so the packing stays injective; fall back to the row form in the
-                # (unreachable in practice) case where the key could overflow int64.
-                key_stride = int(b_ids.max()) + 1
-                a64 = a_ids.astype(np.int64, copy=False)
-                if key_stride and a64.max() <= (np.iinfo(np.int64).max - key_stride) // key_stride:
-                    keys = np.unique(a64 * np.int64(key_stride)
-                                     + b_ids.astype(np.int64, copy=False))
-                    uniq_a = keys // np.int64(key_stride)
-                    uniq_b = keys - uniq_a * np.int64(key_stride)
-                else:  # pragma: no cover - needs > ~3e9 labels in a single tile
-                    pairs = np.unique(np.stack([a_ids, b_ids], axis=-1), axis=0)
-                    uniq_a, uniq_b = pairs[:, 0], pairs[:, 1]
-                # Vectorized packing - no per-pair Python tuple building.
-                ord_a = sum(int(t) * sc for t, sc in zip(tile_idx, strides_c))
-                ord_b = sum(int(t) * sc for t, sc in zip(neighbor, strides_c))
-                edge_a.append(uniq_a + np.int64(ord_a * pack_stride))
-                edge_b.append(uniq_b + np.int64(ord_b * pack_stride))
+                # One sort per tile pair, over every shift: each pair once, however many
+                # shifts find it (fewer edges for the union-find, the same groups).
+                keys = np.unique(np.concatenate(parts))
+                uniq_a = keys // np.int64(key_stride)
+                uniq_b = keys - uniq_a * np.int64(key_stride)
+            if uniq_a.size == 0:
+                continue
+            # Vectorized packing - no per-pair Python tuple building.
+            ord_a = sum(int(t) * sc for t, sc in zip(tile_idx, strides_c))
+            ord_b = sum(int(t) * sc for t, sc in zip(neighbor, strides_c))
+            edge_a.append(uniq_a.astype(np.int64, copy=False) + np.int64(ord_a * pack_stride))
+            edge_b.append(uniq_b.astype(np.int64, copy=False) + np.int64(ord_b * pack_stride))
 
         if release:
             # Safe to free THIS tile's slabs now. A canonical offset has its first nonzero
@@ -902,10 +924,33 @@ def label_array(
     init_args = (mask, struct, shape, grid_shape, connectivity, properties, labeler)
 
     t0 = time.perf_counter()
+    dyna_meta = None
+    if backend == "dyna":
+        from dyna_zarr import operations as _dops
+        dyna_meta = getattr(_dops, "tile_metadata", None)
     if verbose:
+        how = (f"dyna's tile_metadata x{n_pool}" if dyna_meta is not None else
+               f"{'process' if use_process else 'thread'} pool x{n_pool}, labeler={labeler}")
         print(f"Phase A: computing metadata for {n_tiles} tiles (grid_shape={grid_shape}) "
-              f"[{'process' if use_process else 'thread'} pool x{n_pool}, labeler={labeler}]...")
-    if n_pool > 1:
+              f"[{how}]...")
+    if dyna_meta is not None:
+        # dyna-zarr's own Phase A (Workplan WP17, task CC3): every tile read, labeled and
+        # its faces cut in dyna's native engine on n_pool threads without the GIL (scipy per
+        # tile when the engine cannot read the mask). The same local ids as scipy and cc3d,
+        # so `labeler` does not matter; a process pool is not needed.
+        tile_results = []
+        for result in dyna_meta(mask, tuple(int(t) for t in tile_shape), connectivity,
+                                properties=properties, max_threads=n_pool):
+            result["all_ids"] = np.arange(1, result["n_local"] + 1)
+            tile_results.append(result)
+            if verbose:
+                n_interior = len(result["all_ids"]) - len(result["touching_ids"])
+                print(
+                    f"  [Phase A {len(tile_results)}/{n_tiles}] tile {result['tile_idx']}: "
+                    f"n_local={result['n_local']}, interior={n_interior}, "
+                    f"boundary={len(result['touching_ids'])}"
+                )
+    elif n_pool > 1:
         if use_process:
             # "spawn" on every OS. Linux's default "fork" (up to Python 3.13) copies a
             # process whose other threads (dask, TensorStore, earlier pools) may hold
