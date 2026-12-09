@@ -63,6 +63,8 @@ _archive/
 .coverage
 
 # Non-shipped / local-only (bench + perf report; tests ARE tracked and CI-run)
-benchmarks/
+# ... except the script behind the README's 1024³ tables
+benchmarks/*
+!benchmarks/benchmark_1024.py
 reports/
 _fixtures/

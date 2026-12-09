@@ -98,7 +98,7 @@ labels = label_array(mask, tile_shape=(384, 384, 384), connectivity=2, max_threa
 # The result is a lazy DynamicArray. Write it with dyna-zarr's writer, which picks
 # up the tile grid automatically (see the note below).
 dio.write(labels, "labels.zarr", chunks=(96, 96, 96),
-          max_workers=8, overwrite=True)
+          max_threads=8, overwrite=True)
 
 # ...or materialize just a part of it, without computing the rest
 crop = labels[:64, :64, :64].compute()    # a NumPy array of labels 1..N
@@ -160,7 +160,7 @@ labels, diag = label_array(mask, diagnostics=True)  # -> (dask.array.Array, dict
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `mask` | `np.ndarray` \| `dask.array.Array` \| `zarr.Array` | *required* | N-D array; truthy elements are foreground. Read tile by tile, so it may be far larger than RAM. |
+| `mask` | `np.ndarray` \| `dask.array.Array` \| `zarr.Array` \| `dyna_zarr.DynamicArray` | *required* | N-D array; truthy elements are foreground. Read tile by tile, so it may be far larger than RAM. |
 | `tile_shape` | sequence of int | `None` | Size of each processing tile, **one entry per dimension** (its length must equal `mask.ndim`). `None` picks one for you: on `backend="dask"` with a chunked mask it uses the **storage chunk** (the memory-safe choice, since a bigger tile makes dask split every block on the way out); otherwise a ~256 MiB working set over the trailing 3 (spatial) axes, snapped to whole storage chunks, leading (t/c-like) axes left at 1. Pass it explicitly to trade memory for speed. This is an *execution hyperparameter* and does not change the result. See [Choosing `tile_shape`](#choosing-tile_shape). |
 | `connectivity` | int | `2` | Passed to `scipy.ndimage.generate_binary_structure(ndim, connectivity)`. Higher = more diagonal neighbors are considered connected (see [Connectivity](#connectivity)). |
 | `max_threads` | int | `None` (1) | If `> 1`, the eager metadata pass (Phase A) runs over tiles in a pool of this many threads. Each tile touches only its own region, so this is safe. Phase B is lazy: its threads are set by whatever computes or writes the result (dask's scheduler, or `dyna_zarr.io.write(max_threads=)`). |
@@ -341,39 +341,52 @@ dask (see [Downstream composability](#downstream-composability)).
 
 Selected automatically when `mask` is a [dyna-zarr](https://github.com/bugraoezdemir/dyna_zarr)
 `DynamicArray` (install the `[dyna]` extra). Phase A pulls each tile directly
-through dyna's pull model, and Phase B is a native dyna `map_overlap`: each read pulls
+through dyna's pull model, and Phase B is a lazy dyna operation: each read pulls
 only what it needs through a chain of lazy operations, with **no task graph built at all**
-(neither dask's nor one of its own). Two things make this fast:
+(neither dask's nor one of its own). With dyna-zarr 0.2.1 or later, all three steps run in
+dyna's Rust engine: the per-tile labeling and boundary pass of Phase A
+(`tile_metadata`), the reconciliation of the tiles into one numbering (`tile_tables`),
+and the relabeling of Phase B (`label_tiles`). On an older dyna-zarr, tilewise-ccl
+keeps its own Python path for whichever of them is missing, with the same labels.
+Three things make this fast:
 
 - A lazy threshold is **fused into the tile read**. `io.read(path) > 128` is not
   materialized; each tile applies the comparison as it is pulled, so there is no
   separate mask array on disk and no scheduler overhead per tile.
 - Reads are memory-bounded by construction: a tile pull reads exactly the region
   asked for.
+- The per-tile work runs in Rust (dyna-zarr 0.2.1 or later), so the threads set by
+  `max_threads` and by `io.write(max_threads=)` work in parallel instead of taking
+  turns on Python's lock.
 
 The returned array is a lazy `DynamicArray`, so write it with dyna-zarr's writer
-rather than `.to_zarr()`. See the [worked example above](#the-same-without-dask-the-dyna-backend).
+rather than `.to_zarr()`. See the [worked example above](#the-same-with-the-dyna-backend).
 
 - **It writes the chunks requested, directly, without the need for a rechunking.** Therefore, there is no block-splitting step, so fine output chunks cost nothing extra in memory, which is the case where the dask path is most expensive.
 
 ### Picking a backend
 
-Measured on a 1024³ uint8 volume (1 GiB) of mixed-scale objects: 17,086 components from
-~20-voxel specks up to a 386×589×311 structure crossing four tiles. It is stored in 64³ chunks, and after labelling, it is written back to 64³ chunks, 4 workers. Each backend runs at the tile size that suits
-it: dask writes at its tile shape (no block splitting), dyna writes the requested chunks
-directly. **Both find the same 17,086 objects** (numbered differently, since the tile sizes differ):
+Measured on a 1024³ uint8 volume (1 GiB) of mixed-scale objects: 19,460 components from
+27-voxel specks up to a 365×466×407 structure of 9.1 million voxels that crosses many tiles.
+It is stored in 64³ chunks, and after labelling, it is written back to 64³ chunks with 4
+threads on 4 cores, connectivity 2. Each backend runs at the tile size that suits it: dask
+writes at its tile shape (no block splitting), dyna writes the requested chunks directly.
+**Both find the same 19,460 objects as `scipy.ndimage.label`** (numbered differently, since
+the tile sizes differ):
 
 | backend | tile | Phase A | Phase B (write) | total | peak RSS |
 |---|---|---|---|---|---|
-| `dask` | 64³ | 21.9 s | 16.1 s | 38.0 s | 651 MiB |
-| `dyna` | 128³ | **2.4 s** | **9.8 s** | **12.2 s** | **345 MiB** |
+| `dask` | 64³ | 15.6 s | 8.4 s | 24.1 s | **179 MiB** |
+| `dyna` | 128³ | **0.7 s** | **1.9 s** | **2.6 s** | 321 MiB |
 
-`dyna` is ~3x faster end to end on about half the memory, and the margin is widest in
-Phase A (~9x here): dask assembles each tile from many small chunk reads through its task
-graph, while dyna pulls the region directly. **The finer the input chunking, the bigger the gap**. With coarse 128³ input chunks it narrows to ~1.2x, and with small 32³ chunks it grows to ~3.5x.
+`dyna` is ~9x faster end to end, and the margin is widest in Phase A (~20x): with
+dyna-zarr 0.2.1, the per-tile labeling, the reconciliation and the relabeling all run in
+dyna's Rust engine, while the dask path runs tilewise-ccl's own Python code around scipy's
+labeler for each tile. The same volume with tilewise-ccl 0.0.7 and dyna-zarr 0.2.0, before
+these steps moved into dyna's engine, took 25.8 s on `dyna` (Phase A 21.7 s) at 869 MiB.
 
-Peak memory follows the tile: dyna at 256³ tiles peaks near 1 GiB, at 128³ near 350 MiB.
-Set `tile_shape` to the memory you can afford.
+`dask` at 64³ tiles uses the least memory. Peak memory follows the tile and the number of
+threads, so set `tile_shape` to the memory you can afford.
 
 ### What a crop actually costs
 
@@ -382,21 +395,21 @@ tracks the requested region. Same volume as above, writing each target on its ow
 
 | target | % of volume | `dask` write (tile 64³) | `dyna` write (tile 128³) |
 |---|---|---|---|
-| full volume | 100% | 16.20 s | 9.71 s |
-| one half | 50% | 8.16 s | 5.15 s |
-| one octant | 12.5% | 2.13 s | 1.41 s |
-| largest object's bbox | 0.035% | 0.08 s | 0.39 s |
-| a median-sized object | 0.000006% | 0.02 s | 0.10 s |
+| full volume | 100% | 8.44 s | 1.88 s |
+| one half | 50% | 4.55 s | 0.95 s |
+| one octant | 12.5% | 1.15 s | 0.25 s |
+| largest object's bbox | 6.45% | 1.24 s | 0.54 s |
+| a median-sized object | 0.0000025% | 0.01 s | 0.01 s |
 
-Peak RSS stays flat down each column (~630 to 650 MiB for dask, ~360 to 400 MiB for dyna)
+Peak RSS stays flat down each column (~160 to 200 MiB for dask, ~280 to 325 MiB for dyna)
 because it is set by `tile_shape × max_threads`, not by how much you write.
 
-Note the crossover at the bottom: dask's 64³ tiles make sub-tile crops cheaper than dyna's
-128³ ones, since a crop smaller than a tile still labels whole tiles. That is a `tile_shape`
-effect, not a backend one: drop dyna to 64³ tiles and it matches. The trade is worth it in
-the other direction: the larger tile is what makes dyna's Phase A ~9x faster.
+A crop smaller than a tile still labels whole tiles, so dyna's 128³ tiles do more work per
+small crop than dask's 64³ ones. Here that work is cheap enough that the smallest crop
+costs the same on both.
 
-This benchmark was obtained on one machine. The qualitative behaviour should generalize, but the absolute timings and ratios depend on hardware, chunking, tile size and workload.
+The volume is made by [`benchmarks/benchmark_1024.py`](benchmarks/benchmark_1024.py) (seed 0),
+which also runs these cases, each in a fresh process, best of two. They were measured on one node of a cluster (AMD EPYC 9754, 4 cores pinned), with dask 2026.11.0, zarr 3.4.2, numpy 2.5.5 and scipy 1.18.1. The qualitative behaviour should generalize, but the absolute timings and ratios depend on hardware, chunking, tile size and workload.
 
 `labeler="cc3d"` follows the same logic: it is faster per call but holds the GIL, so it works best with `max_processes`.
 
